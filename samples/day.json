@@ -1,0 +1,12 @@
+{
+  "session": "weekday",
+  "materials": [
+    {"clip": "opening", "frame_samples": [120]},
+    {"clip": "notice", "frame_samples": [-80]}
+  ],
+  "rundown": [
+    {"clip": "opening", "offset": 0, "count": 1},
+    {"clip": "notice", "offset": 0, "count": 1},
+    {"empty": 1}
+  ]
+}
