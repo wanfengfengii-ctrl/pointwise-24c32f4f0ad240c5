@@ -10,9 +10,10 @@ from pathlib import Path
 from threading import Event
 
 from air.stream import (
-    AirClient, JsonClient, JsonService, decode_audio, integer_field, operation_fields, running,
-    serve_air, text_field,
+    AirClient, JsonClient, JsonService, decode_audio, integer_field, operation_fields,
+    optional_positive_integer, running, serve_air, text_field,
 )
+from desk.custody import KINDS, DeskCustody
 from desk.intake import submit_redaction
 from desk.orders import DeskOrderStore
 from desk.status import get_redaction_status
@@ -31,6 +32,7 @@ def initialize_console(path) -> None:
         SessionStore(db).initialize()
         DispatchQueue(db).initialize()
         DeskOrderStore(db).initialize()
+        DeskCustody(db).initialize()
         ReviewArchive(db).initialize()
 
 
@@ -53,8 +55,11 @@ def serve_console(path, air: AirClient, now=time.time_ns, port: int = 0) -> Json
             return asdict(found)
 
     def open_program(data):
+        hot_frames = optional_positive_integer(data, 'hot_frames')
         with console_transaction(path, write=True) as db:
-            return SessionStore(db).open_session(text_field(data, 'session'), data.get('rundown'), now())
+            return SessionStore(db).open_session(
+                text_field(data, 'session'), data.get('rundown'), now(), hot_frames,
+            )
 
     def program_info(data, *, include_beats=False):
         session = text_field(data, 'session')
@@ -69,6 +74,30 @@ def serve_console(path, air: AirClient, now=time.time_ns, port: int = 0) -> Json
         session, frame = text_field(data, 'session'), integer_field(data, 'frame')
         with console_transaction(path, write=True) as db:
             return DispatchQueue(db).offer_frame(session, frame, now())
+
+    def custody_store(data):
+        session = text_field(data, 'session')
+        frame = integer_field(data, 'frame')
+        operation = text_field(data, 'operation')
+        kind = data.get('kind')
+        source = data.get('source')
+        audio_b64 = data.get('audio_b64')
+        if kind not in KINDS or not isinstance(audio_b64, str):
+            raise ValueError('invalid_request')
+        if source is not None and not isinstance(source, dict):
+            raise ValueError('invalid_request')
+        with console_transaction(path, write=True) as db:
+            SessionStore(db).get_session(session)
+            return DeskCustody(db).store(session, frame, operation, kind, source, audio_b64)
+
+    def custody_audio(data):
+        session, frame = text_field(data, 'session'), integer_field(data, 'frame')
+        with console_transaction(path) as db:
+            held = DeskCustody(db).read(session, frame)
+            if held is None:
+                raise ValueError('frame_not_found')
+            return {'session': session, 'frame': frame, 'audio_b64': held['audio_b64'],
+                    'audio_sha256': held['audio_sha256']}
 
     def dispatch_status(data):
         session = text_field(data, 'session')
@@ -100,6 +129,8 @@ def serve_console(path, air: AirClient, now=time.time_ns, port: int = 0) -> Json
         '/internal_session': program_info,
         '/dispatch_status': dispatch_status,
         '/internal_candidate': offer,
+        '/internal_custody': custody_store,
+        '/internal_audio': custody_audio,
         '/redaction_submit': redact,
         '/redaction_status': redaction_status,
         '/session_close': lambda data: close_session(path, air, text_field(data, 'session')),

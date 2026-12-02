@@ -74,10 +74,31 @@ class AirLedger:
             SELECT 1 FROM redactions WHERE session = ? AND first <= ? AND last >= ? LIMIT 1
         ''', (session, frame, frame)).fetchone() is not None
 
-    def append_delivery(self, db, receipt: dict) -> None:
+    def append_delivery(self, db, receipt: dict, audio_sha256: str, hot_frames: int | None) -> None:
+        metadata = {key: receipt[key] for key in ('session', 'operation', 'frame', 'kind', 'source')}
+        metadata['audio_sha256'] = audio_sha256
+        metadata['audio_b64'] = receipt['audio_b64']
         db.execute('INSERT INTO deliveries (session, frame, receipt) VALUES (?, ?, ?)', (
-            receipt['session'], receipt['frame'], json.dumps(receipt),
+            receipt['session'], receipt['frame'], json.dumps(metadata),
         ))
+        if hot_frames is not None:
+            self._trim_audio(db, receipt['session'], hot_frames)
+
+    @staticmethod
+    def _trim_audio(db, session: str, hot_frames: int) -> None:
+        rows = db.execute('''
+            SELECT frame FROM deliveries
+            WHERE session = ? AND instr(receipt, '"audio_b64"') > 0 ORDER BY frame DESC
+        ''', (session,)).fetchall()
+        for (frame,) in rows[max(hot_frames, 0):]:
+            metadata = json.loads(db.execute(
+                'SELECT receipt FROM deliveries WHERE session = ? AND frame = ?', (session, frame)
+            ).fetchone()[0])
+            metadata.pop('audio_b64', None)
+            db.execute(
+                'UPDATE deliveries SET receipt = ? WHERE session = ? AND frame = ?',
+                (json.dumps(metadata), session, frame),
+            )
 
     def record_redaction(self, db, outcome: dict) -> None:
         db.execute('''

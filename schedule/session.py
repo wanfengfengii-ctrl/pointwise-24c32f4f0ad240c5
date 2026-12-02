@@ -24,6 +24,7 @@ class Session:
     frame_count: int
     spans: list[dict]
     report_id: str | None
+    hot_frames: int | None = None
 
     def to_json(self) -> dict:
         return {
@@ -50,6 +51,9 @@ class SessionStore:
                 report_id TEXT UNIQUE
             )
         ''')
+        columns = {row[1] for row in self.db.execute('PRAGMA table_info(sessions)')}
+        if 'hot_frames' not in columns:
+            self.db.execute('ALTER TABLE sessions ADD COLUMN hot_frames INTEGER')
         self.db.execute('''
             CREATE TABLE IF NOT EXISTS planned_beats (
                 session TEXT NOT NULL REFERENCES sessions(session),
@@ -62,14 +66,14 @@ class SessionStore:
             )
         ''')
 
-    def open_session(self, session: str, rundown: list, opened_ns: int) -> dict:
+    def open_session(self, session: str, rundown: list, opened_ns: int, hot_frames: int | None = None) -> dict:
         exists = self.db.execute('SELECT 1 FROM sessions WHERE session = ?', (session,)).fetchone()
         if exists:
             raise ValueError('session_exists')
         frozen = compile_rundown(MaterialLibrary(self.db), rundown)
         self.db.execute(
-            'INSERT INTO sessions (session, opened_ns, frame_count, spans) VALUES (?, ?, ?, ?)',
-            (session, opened_ns, len(frozen.beats), json.dumps(frozen.spans)),
+            'INSERT INTO sessions (session, opened_ns, frame_count, spans, hot_frames) VALUES (?, ?, ?, ?, ?)',
+            (session, opened_ns, len(frozen.beats), json.dumps(frozen.spans), hot_frames),
         )
         self.db.executemany(
             'INSERT INTO planned_beats (session, frame, clip, revision, offset) VALUES (?, ?, ?, ?, ?)',
@@ -80,10 +84,17 @@ class SessionStore:
         return result
 
     def get_session(self, session: str) -> Session:
-        row = self.db.execute('SELECT * FROM sessions WHERE session = ?', (session,)).fetchone()
+        row = self.db.execute(
+            'SELECT session, opened_ns, frame_count, spans, report_id, hot_frames '
+            'FROM sessions WHERE session = ?',
+            (session,),
+        ).fetchone()
         if row is None:
             raise ValueError('session_not_found')
-        return Session(session, row['opened_ns'], row['frame_count'], json.loads(row['spans']), row['report_id'])
+        return Session(
+            row['session'], row['opened_ns'], row['frame_count'], json.loads(row['spans']),
+            row['report_id'], row['hot_frames'],
+        )
 
     def get_beat(self, session: str, frame: int) -> PlannedBeat:
         row = self.db.execute(

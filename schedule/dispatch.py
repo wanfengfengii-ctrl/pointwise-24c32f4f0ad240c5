@@ -52,4 +52,5 @@ class DispatchQueue:
             'kind': candidate.kind,
             'source': candidate.source,
             'audio_b64': base64.b64encode(candidate.samples).decode('ascii'),
+            'hot_frames': program.hot_frames,
         }

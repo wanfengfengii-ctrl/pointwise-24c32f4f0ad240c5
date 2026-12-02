@@ -57,4 +57,4 @@ python3 -B -m desk.console serve --desk-db desk.sqlite --air-db air.sqlite --des
 
 收场核对播出库实送记录。只有派发记录的帧仍列为缺失，`incomplete` 不会签发报告。实送证据暂不可达时也保留场次。报告按节目位置留存逐帧实送类型、不可变素材出处和相关消音单。签发时未取得端侧结局的原单在报告中为 `pending`。签发后的报告和原收场号可重复领取。
 
-`/internal_candidate`、`/internal_session`、`/air_apply_redaction`、`/air_redaction_status` 和 `/air_close_snapshot` 是两个本机端点之间的交接路径。控制台准备冻结候选，播出端提交首次交付，再独立返回回执。收场证据中的实送与端侧原单来自同一次播出库读取。
+`/internal_candidate`、`/internal_session`、`/internal_custody`、`/internal_audio`、`/air_apply_redaction`、`/air_redaction_status` 和 `/air_close_snapshot` 是两个本机端点之间的交接路径。控制台准备冻结候选，播出端提交首次交付，再独立返回回执。限容场的首送在播出库落账前先把实际类型、出处和完整实送 PCM 交给控制台保管；播出库只留最新的 `hot_frames` 帧音频，其余帧的首执元数据照留。脱离编排素材复领或收场时，播出端按原首执摘要向控制台取回同场同帧的保管音频。收场证据中的实送与端侧原单来自同一次播出库读取。

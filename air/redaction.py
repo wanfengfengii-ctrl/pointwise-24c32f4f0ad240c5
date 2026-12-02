@@ -1,6 +1,6 @@
 from dataclasses import asdict, dataclass
 
-from air.history import read_delivered_frames, read_redaction_outcome
+from air.history import read_delivery_metas, read_redaction_outcome
 from air.ledger import AirLedger
 
 
@@ -39,7 +39,7 @@ def apply_redaction(
             return existing
         if not 1 <= first <= last <= frame_count:
             raise ValueError('interval_out_of_bounds')
-        deliveries = read_delivered_frames(db, session, first, last)
+        deliveries = read_delivery_metas(db, session, first, last)
         outcome = asdict(RedactionOutcome(session, operation, first, last, classify_interval(deliveries, first, last)))
         ledger.record_redaction(db, outcome)
         return outcome

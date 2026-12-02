@@ -8,7 +8,11 @@ from threading import Thread
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from air.history import read_close_snapshot, read_delivered_frames, read_frame_receipt, read_redaction_outcome
+from air.custody import audio_digest
+from air.errors import PortUnavailable
+from air.history import (
+    fetch_deliveries, fetch_frame, read_close_snapshot, read_redaction_outcome, resolve_receipt,
+)
 from air.ledger import AirLedger
 from air.playout import send_frame
 from air.redaction import apply_redaction
@@ -25,40 +29,6 @@ ERROR_STATUS = {
     'frame_not_due': 409, 'frame_not_next': 409, 'source_unavailable': 503,
     'invalid_close_evidence': 503,
 }
-
-
-class PortUnavailable(RuntimeError):
-    pass
-
-
-def text_field(data: dict, name: str) -> str:
-    value = data.get(name)
-    if (
-        not isinstance(value, str) or not value.strip() or len(value) > 128
-        or '\x00' in value or any(0xD800 <= ord(char) <= 0xDFFF for char in value)
-    ):
-        raise ValueError('invalid_request')
-    return value
-
-
-def integer_field(data: dict, name: str) -> int:
-    value = data.get(name)
-    if type(value) is not int or not -(2**63) <= value < 2**63:
-        raise ValueError('invalid_request')
-    return value
-
-
-def operation_fields(data: dict) -> tuple[str, str]:
-    return text_field(data, 'session'), text_field(data, 'operation')
-
-
-def decode_audio(value: str) -> bytes:
-    if not isinstance(value, str):
-        raise ValueError('invalid_audio')
-    try:
-        return base64.b64decode(value, validate=True)
-    except (ValueError, binascii.Error) as error:
-        raise ValueError('invalid_audio') from error
 
 
 class JsonClient:
@@ -165,6 +135,49 @@ class AirClient(JsonClient):
         return self.post('air_close_snapshot', {'session': session})
 
 
+def text_field(data: dict, name: str) -> str:
+    value = data.get(name)
+    if (
+        not isinstance(value, str) or not value.strip() or len(value) > 128
+        or '\x00' in value or any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+    ):
+        raise ValueError('invalid_request')
+    return value
+
+
+def integer_field(data: dict, name: str) -> int:
+    value = data.get(name)
+    if type(value) is not int or not -(2**63) <= value < 2**63:
+        raise ValueError('invalid_request')
+    return value
+
+
+def positive_integer_field(data: dict, name: str) -> int:
+    value = data.get(name)
+    if type(value) is not int or not 1 <= value < 2**63:
+        raise ValueError('invalid_request')
+    return value
+
+
+def optional_positive_integer(data: dict, name: str) -> int | None:
+    if name not in data:
+        return None
+    return positive_integer_field(data, name)
+
+
+def operation_fields(data: dict) -> tuple[str, str]:
+    return text_field(data, 'session'), text_field(data, 'operation')
+
+
+def decode_audio(value: str) -> bytes:
+    if not isinstance(value, str):
+        raise ValueError('invalid_audio')
+    try:
+        return base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise ValueError('invalid_audio') from error
+
+
 def serve_air(path, console: JsonClient, port: int = 0) -> JsonService:
     ledger = AirLedger(path)
     ledger.initialize()
@@ -172,9 +185,27 @@ def serve_air(path, console: JsonClient, port: int = 0) -> JsonService:
     def offer(session, frame):
         return console.post('internal_candidate', {'session': session, 'frame': frame})
 
+    def store_custody(session, frame, operation, played):
+        return console.post('internal_custody', {
+            'session': session, 'frame': frame, 'operation': operation,
+            'kind': played['kind'], 'source': played['source'], 'audio_b64': played['audio_b64'],
+        })
+
+    def audio_lookup(session, frame, meta):
+        try:
+            stored = console.post('internal_audio', {'session': session, 'frame': frame})
+        except ValueError as error:
+            raise PortUnavailable('custody_audio') from error
+        audio = stored.get('audio_b64') if isinstance(stored, dict) else None
+        if not isinstance(audio, str) or audio_digest(audio) != meta.get('audio_sha256'):
+            raise PortUnavailable('custody_audio')
+        return audio
+
     def send(data):
         session, operation = operation_fields(data)
-        return send_frame(ledger, session, operation, integer_field(data, 'frame'), offer)
+        return send_frame(
+            ledger, session, operation, integer_field(data, 'frame'), offer, audio_lookup, store_custody,
+        )
 
     def redact(data):
         session, operation = operation_fields(data)
@@ -193,14 +224,18 @@ def serve_air(path, console: JsonClient, port: int = 0) -> JsonService:
     def receipt(data):
         session, frame = text_field(data, 'session'), integer_field(data, 'frame')
         with ledger.read_transaction() as db:
-            result = read_frame_receipt(db, session, frame)
-            if result is None:
+            found = fetch_frame(db, session, frame)
+            if found is None:
                 raise ValueError('frame_not_found')
-            return result
+            result = resolve_receipt(found[0], found[1], audio_lookup)
+        return result
 
     def history(data):
+        session = text_field(data, 'session')
         with ledger.read_transaction() as db:
-            return read_delivered_frames(db, text_field(data, 'session'))
+            pairs = fetch_deliveries(db, session)
+            receipts = [resolve_receipt(meta, audio, audio_lookup) for meta, audio in pairs]
+        return receipts
 
     return JsonService({
         '/frame_send': send,
@@ -208,5 +243,7 @@ def serve_air(path, console: JsonClient, port: int = 0) -> JsonService:
         '/air_history': history,
         '/air_apply_redaction': redact,
         '/air_redaction_status': redaction_status,
-        '/air_close_snapshot': lambda data: read_close_snapshot(ledger, text_field(data, 'session')),
+        '/air_close_snapshot': lambda data: read_close_snapshot(
+            ledger, text_field(data, 'session'), audio_lookup,
+        ),
     }, port)
